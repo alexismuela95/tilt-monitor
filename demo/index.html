@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tilt Monitor: try the system</title>
+<style>
+:root { --ink:#262626; --grey:#6B6B6B; --pale:#E3E3E3; --blue:#174A7E; --red:#B3402A; }
+* { box-sizing:border-box; }
+body { margin:0; background:#fff; color:var(--ink); font:16px/1.5 "Century Gothic", CenturyGothic, "Trebuchet MS", sans-serif; }
+main { max-width:1100px; margin:0 auto; padding:26px 20px 48px; }
+h1 { font-size:27px; margin:0; } h2 { font-size:17px; margin:0 0 6px; color:var(--blue); }
+p { margin:4px 0 0; color:var(--grey); max-width:74ch; }
+button, input { font:inherit; } button { cursor:pointer; border:1px solid #BDBDBD; background:#fff; padding:6px 14px; color:var(--ink); }
+button:hover { border-color:var(--ink); } button[aria-pressed=true] { background:var(--red); border-color:var(--red); color:#fff; }
+button:focus-visible, input:focus-visible, #scene:focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
+.top { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.2fr); gap:36px; margin-top:24px; align-items:start; }
+#scene { touch-action:none; cursor:grab; user-select:none; border:1px solid var(--pale); }
+#scene.held { cursor:grabbing; }
+#scheme { width:100%; aspect-ratio:460/480; display:block; }
+.row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:12px; }
+#state { font-size:30px; line-height:1.2; font-weight:bold; min-height:36px; } #state.alert { color:var(--red); }
+#why { min-height:24px; margin:2px 0 8px; }
+#chart { width:100%; height:290px; display:block; touch-action:pan-y; }
+#limit { flex:1; min-width:140px; accent-color:var(--red); } output { color:var(--red); font-weight:bold; min-width:44px; }
+section { margin-top:34px; border-top:1px solid var(--pale); padding-top:20px; }
+.steps { display:grid; grid-template-columns:150px minmax(0,1fr); gap:12px 18px; align-items:center; margin-top:14px; }
+.steps b { font-weight:bold; } .steps small { display:block; color:var(--grey); font-size:13px; }
+#bytes { display:flex; flex-wrap:wrap; gap:3px; font:14px Consolas, "Courier New", monospace; }
+#bytes span { width:31px; height:31px; display:grid; place-items:center; border:1px solid var(--blue); }
+#bytes .secret { background:var(--blue); color:#fff; } #bytes .seal { background:#C9D6E4; border-color:#C9D6E4; }
+#bytes .changed { background:var(--red); border-color:var(--red); color:#fff; } #bytes.lost { opacity:.25; }
+#opened { font-size:18px; font-weight:bold; } #opened.no { color:var(--red); }
+#counts { font-variant-numeric:tabular-nums; }
+[hidden] { display:none !important; }
+@media (max-width:760px) { .top { grid-template-columns:1fr; gap:22px; } main { padding:18px 14px 36px; } h1 { font-size:23px; } .steps { grid-template-columns:1fr; gap:4px; } .steps > div { margin-bottom:12px; } #state { font-size:24px; } #chart { height:240px; } #bytes span { width:29px; height:29px; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Tilt Monitor</h1>
+<p id="about">Tilt the sensor and follow the measurement: it is encrypted, sent by radio, verified and compared with the limit. This page simulates the sensor. The encryption is real.</p>
+<div class="top">
+<div>
+<h2 id="hold">Drag the sensor to tilt it</h2>
+<div id="scene" tabindex="0" role="application" aria-label="Sensor connected by four cables to a board with a screen. Drag the sensor, or use the arrow keys, to change the tilt">
+<canvas id="scheme"></canvas>
+</div>
+<div class="row"><button id="zero">Set zero here</button><button id="phone" hidden>Use the sensor of my phone</button><button id="flat">Leave it flat</button></div>
+</div>
+<div>
+<div id="state" aria-live="polite"></div>
+<p id="why"></p>
+<canvas id="chart" role="img" aria-label="Change of tilt in the last messages, with the limit"></canvas>
+<div class="row"><label for="limit">Limit</label><input id="limit" type="range" min="1" max="15" step="0.5" value="5"><output id="value">5°</output></div>
+</div>
+</div>
+<section>
+<h2>What travels by radio</h2>
+<p id="hint">Try to deceive the system with one of these buttons.</p>
+<div class="row" id="attacks"><button id="change">Change one byte</button><button id="repeat">Repeat an old message</button><button id="block" aria-pressed="false">Block the radio</button></div>
+<div class="steps">
+<b>The node measures</b><div id="measured"></div>
+<b>Anyone nearby receives<small>White: node and counter. Blue: encrypted. Light: seal</small></b><div id="bytes"></div>
+<b>The station decides</b><div id="opened" aria-live="polite"></div>
+</div>
+<p id="counts"></p>
+</section>
+</main>
+<script src="ccm.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), BLUE = "#174A7E", RED = "#B3402A", GREY = "#6B6B6B", PALE = "#E3E3E3", GLOW = "#9BE8F2";
+const FONT = '"Century Gothic", CenturyGothic, "Trebuchet MS", sans-serif', SHOWN = 60, IN_A_ROW = 3;
+const real = new URLSearchParams(location.search).has("live");  // opened by: python -m station listen --view
+const key = Array.from(crypto.getRandomValues(new Uint8Array(16)));  // a new key each time that the page is opened
+const tilt = { x: 0, y: 0 }, zero = { x: 0, y: 0 }, count = { accepted: 0, rejected: 0, lost: 0 };
+let slots = [], counter = 0, limit = 5, alert = false, high = 0, low = 0, blocked = false, touched = false, old = null, last = null;
+const every = 1000;
+let earlier = { alert: false, high: 0, low: 0 };  // the state before the first message of the figure
+let unknown = "", measured = null;  // with the real boards: why the tilt is not known now, and the last good reading
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v)), noise = () => (Math.random() + Math.random() + Math.random() - 1.5) * .06;
+const power = mv => mv < 1000 ? "powered by USB" : `battery ${(mv / 1000).toFixed(2)} V`;
+const degrees = v => v.toFixed(v < 9.95 ? 2 : 1) + "°";
+
+// The rules of station/review.py: three high readings start an alert, and three low ones end it.
+function next(state, change) {
+  if (change == null) return state;
+  const high = change > limit ? state.high + 1 : 0, low = change > limit ? 0 : state.low + 1;
+  return { alert: high >= IN_A_ROW || (state.alert && low < IN_A_ROW), high, low };
+}
+
+function clear() { slots = []; earlier = { alert: false, high: 0, low: 0 }; judge(); drawChart(); }
+
+function judge() {
+  ({ alert, high, low } = slots.reduce((state, s) => next(state, s.change), earlier));
+  const now = [...slots].reverse().find(s => s.change != null), silent = slots.slice(-3).every(s => s.change == null) && slots.length > 2;
+  $("state").className = alert || silent ? "alert" : "";
+  $("state").textContent = silent ? "No data" : alert ? "Alert: " + degrees(now?.change ?? 0) : now ? degrees(now.change) + (now.change > limit ? ", over the limit" : ", under the limit") : "Waiting for messages";
+  $("why").textContent = silent ? "The station does not know the tilt, and it says so. The last value is not repeated." :
+    alert ? (low ? `${low} low reading${low > 1 ? "s" : ""}. Three in a row end the alert.` : "Three or more readings in a row are over the limit.") :
+    high ? `${high} high reading${high > 1 ? "s" : ""}. Three in a row are necessary for an alert.` : "";
+}
+
+function add(slot) {
+  slots.push(slot);
+  if (slots.length > SHOWN) earlier = next(earlier, slots.shift().change);
+  judge();
+  drawChart();
+}
+
+function changeOf(r) { return Math.hypot(r.x - zero.x, r.y - zero.y); }
+
+function showMessage(m, changed = -1, lost = false) {
+  $("bytes").className = lost ? "lost" : "";
+  $("bytes").replaceChildren(...m.map((v, i) => {
+    const cell = document.createElement("span");
+    cell.textContent = v.toString(16).padStart(2, "0");
+    cell.className = i === changed ? "changed" : i > 11 ? "seal" : i > 4 ? "secret" : "";
+    return cell;
+  }));
+}
+
+function decide(text, bad) { $("opened").textContent = text; $("opened").className = bad ? "no" : ""; }
+
+function counts() {
+  $("counts").textContent = `Accepted: ${count.accepted}. Rejected: ${count.rejected}. Lost: ${count.lost}.`;
+}
+
+function receive(m, changed) {
+  const r = decode(m, key);
+  showMessage(m, changed);
+  if (!r) { count.rejected++; decide("Rejected: the seal does not match. Somebody changed the message.", true); counts(); return false; }
+  if (last && r.counter <= last.counter) { count.rejected++; decide(`Rejected: message ${r.counter} had already arrived.`, true); counts(); return false; }
+  if (last) count.lost += r.counter - last.counter - 1;
+  last = r; count.accepted++;
+  decide(`Accepted. Message ${r.counter}: x ${r.x.toFixed(2)}°, y ${r.y.toFixed(2)}°`);
+  counts();
+  return true;
+}
+
+function measure() { return { node: 1, counter: ++counter, x: tilt.x + noise(), y: tilt.y + noise(), battery: 4020, flags: 0 }; }
+
+let quietUntil = 0;
+function send() {
+  if (real) return;
+  pulse = performance.now();
+  const r = measure(), m = encode(r, key), wait = performance.now() < quietUntil;
+  $("measured").textContent = `x ${r.x.toFixed(2)}°, y ${r.y.toFixed(2)}°, ${power(r.battery)}`;
+  if (blocked) {
+    add({ change: null });
+    showMessage(m, -1, true);
+    decide("Nothing arrives.", true);
+    return;
+  }
+  if (counter % 5 === 0 || !old) old = m;
+  if (wait) {  // keep the result of the attack on the screen while the good messages continue
+    const good = decode(m, key); count.lost += good.counter - last.counter - 1; last = good; count.accepted++; counts();
+  } else receive(m);
+  add({ change: changeOf(r) });
+}
+
+function attack(m, changed) {
+  quietUntil = performance.now() + 3500;
+  if (blocked) { showMessage(m, changed, true); decide("Nothing arrives. The radio is also blocked for the attacker.", true); return; }
+  receive(m, changed);
+  if (slots.length) { slots[slots.length - 1].attack = true; drawChart(); }
+}
+
+// ---- The scheme: the sensor moves, and the board with the screen stays still
+const shown = { x: 0, y: 0 };
+let pulse = -9999;
+
+// The direction "up", as the sensor measures it with gravity, gives the rotation of the drawing. The angle is not exaggerated.
+function rotation(x, y) {
+  let a = Math.sin(x * Math.PI / 180), b = Math.sin(y * Math.PI / 180);
+  const size = Math.hypot(a, b), k = size > .999 ? .999 / size : 1;
+  a *= k; b *= k;
+  const c = Math.sqrt(1 - a * a - b * b), f = 1 / (1 + c);
+  return ([p, q, r]) => [p * (1 - a * a * f) - q * a * b * f - r * a, -p * a * b * f + q * (1 - b * b * f) - r * b, p * a + q * b + r * c];
+}
+const TURN = -.42, RISE = .66;
+function project([x, y, z]) {
+  const p = x * Math.cos(TURN) - y * Math.sin(TURN), q = x * Math.sin(TURN) + y * Math.cos(TURN);
+  return [230 + 92 * p, 172 - 92 * (q * Math.sin(RISE) + z * Math.cos(RISE))];
+}
+
+function drawScheme() {
+  const c = $("scheme"), width = c.clientWidth, d = devicePixelRatio || 1, size = Math.round(width * d);
+  if (!width) return;
+  if (c.width !== size) { c.width = size; c.height = Math.round(size * 480 / 460); }
+  const g = c.getContext("2d"), k = size / 460;
+  g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, 460, 480);
+  g.lineJoin = g.lineCap = "round"; g.textBaseline = "middle";
+  shown.x += (tilt.x - shown.x) * (real ? .08 : .4); shown.y += (tilt.y - shown.y) * (real ? .08 : .4);
+  const x = shown.x - zero.x, y = shown.y - zero.y, total = Math.hypot(x, y), over = total > limit, color = over ? RED : BLUE;
+  const now = rotation(shown.x, shown.y), start = rotation(zero.x, zero.y), at = p => project(now(p)), was = p => project(start(p));
+  const shape = (points, fill, stroke, open) => {
+    g.beginPath(); points.forEach(p => g.lineTo(...p)); if (!open) g.closePath();
+    if (fill) { g.fillStyle = fill; g.fill(); } if (stroke) { g.strokeStyle = stroke; g.stroke(); }
+  };
+  const text = (t, px, py, fill, font = 13, align = "left") => { g.fillStyle = fill; g.font = (typeof font === "number" ? font + "px " : font) + FONT; g.textAlign = align; g.fillText(t, px, py); };
+  const box = (x0, y0, x1, y1, z0, z1, top, side) => {  // only the faces that can be seen
+    const P = (a, b, z) => at([a, b, z]);
+    for (const [face, fill] of [[[P(x0, y0, z0), P(x1, y0, z0), P(x1, y1, z0), P(x0, y1, z0)].reverse(), side], [[P(x0, y0, z0), P(x1, y0, z0), P(x1, y0, z1), P(x0, y0, z1)], side],
+      [[P(x1, y0, z0), P(x1, y1, z0), P(x1, y1, z1), P(x1, y0, z1)], side], [[P(x1, y1, z0), P(x0, y1, z0), P(x0, y1, z1), P(x1, y1, z1)], side],
+      [[P(x0, y1, z0), P(x0, y0, z0), P(x0, y0, z1), P(x0, y1, z1)], side], [[P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1)], top]]) {
+      const [a, b, e] = face;
+      if ((b[0] - a[0]) * (e[1] - a[1]) - (b[1] - a[1]) * (e[0] - a[0]) < 0) shape(face, fill, fill);
+    }
+  };
+
+  // The zero position and the direction that it had
+  g.lineWidth = 1.3; g.setLineDash([5, 4]);
+  shape([[-1.1, -.8, 0], [1.1, -.8, 0], [1.1, .8, 0], [-1.1, .8, 0]].map(was), "", "#9A9A9A");
+  g.setLineDash([]);
+
+  // The sensor
+  g.lineWidth = 1;
+  box(-1.1, -.8, 1.1, .8, -.05, .05, "#2A6099", "#123A60");
+  const hole = (a, b) => shape(Array.from({ length: 20 }, (_, i) => at([a + .1 * Math.cos(i * .314), b + .1 * Math.sin(i * .314), .051])), "#fff");
+  const top = now([0, 0, 1]), seen = project([top[0], top[1], top[2]])[1] < 172 + 92 * .9 && (-(top[0] * Math.sin(TURN) + top[1] * Math.cos(TURN)) * Math.cos(RISE) + top[2] * Math.sin(RISE)) > 0;
+  if (seen) {
+    hole(-.92, .62); hole(.92, .62);
+    box(-.24, -.08, .24, .4, .05, .16, "#2B2B2B", "#111");
+    for (const [a, b] of [[-.7, .1], [-.7, .35], [.55, .1], [.55, .35]]) box(a, b, a + .17, b + .09, .05, .1, "#D8C9A8", "#A8987A");
+    box(-.95, -.75, .95, -.55, .05, .2, "#3A3A3A", "#1B1B1B");
+  }
+
+  // Four cables from the sensor to the board
+  const names = ["VCC", "GND", "SCL", "SDA"], wires = ["#8A8A8A", "#3A3A3A", "#6F9BC8", BLUE];
+  names.forEach((name, i) => {
+    const a = at([-.72 + i * .235, -.65, .2]), bx = 168 + i * 34, by = 304;
+    g.strokeStyle = wires[i]; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(...a); g.bezierCurveTo(a[0] - 4, a[1] + 46, bx, by - 48, bx, by); g.stroke();
+    text(name, bx + 5, by - 12, GREY, 10);
+  });
+
+  // The angle between the zero and the sensor
+  if (seen) {
+    const from = now([0, 0, 0]), end = at([0, 0, 1.45]), base = was([0, 0, 1.45]), foot = project(from);
+    g.lineWidth = 1.3; g.setLineDash([5, 4]); shape([foot, base], "", "#7A7A7A", true); g.setLineDash([]);
+    g.lineWidth = 2.6; shape([foot, end], "", color, true);
+    if (total > .4) {
+      g.lineWidth = 2;
+      shape(Array.from({ length: 13 }, (_, i) => project(rotation(zero.x + x * i / 12, zero.y + y * i / 12)([0, 0, 1.2]))), "", color, true);
+    }
+    const right = end[0] >= base[0] - 1;
+    if (!unknown) {
+      g.strokeStyle = "#fff"; g.lineWidth = 7; g.font = "bold 24px " + FONT; g.textAlign = right ? "left" : "right"; g.strokeText(total.toFixed(1) + "°", end[0] + (right ? 12 : -12), end[1] - 6);
+      text(total.toFixed(1) + "°", end[0] + (right ? 12 : -12), end[1] - 6, color, "bold 24px ", right ? "left" : "right");
+    }
+    if (total > .4) text("Zero", base[0] + (right ? -8 : 8), base[1] + 2, GREY, 12, right ? "right" : "left");
+    for (const [name, tail, head] of [["x", [1.1, 0, 0], [1.45, 0, 0]], ["y", [0, .8, 0], [0, 1.2, 0]]]) {
+      const p = at(tail), q = at(head), n = Math.atan2(q[1] - p[1], q[0] - p[0]);
+      g.lineWidth = 1.6; shape([p, q], "", GREY, true);
+      shape([[q[0] - 7 * Math.cos(n - .45), q[1] - 7 * Math.sin(n - .45)], q, [q[0] - 7 * Math.cos(n + .45), q[1] - 7 * Math.sin(n + .45)]], "", GREY, true);
+      text(name, q[0] + 9 * Math.cos(n), q[1] + 9 * Math.sin(n), GREY, 14, "center");
+    }
+  }
+  if (unknown) {  // do not show an old angle as if it were the present one
+    g.fillStyle = "rgba(255,255,255,.8)"; g.fillRect(0, 0, 460, 292);
+    text(unknown, 230, 160, RED, "bold 24px ", "center");
+  }
+  text("Sensor", 12, 22, BLUE, "bold 14px "); text("MPU-6050", 12, 40, GREY, 12);
+
+  // The board, always still
+  g.fillStyle = "#F4F4F4"; g.strokeStyle = "#8A8A8A"; g.lineWidth = 1.3;
+  g.beginPath(); g.roundRect(44, 302, 346, 170, 8); g.fill(); g.stroke();
+  for (let i = 0; i < 17; i++) for (const py of [309, 465]) { g.fillStyle = "#C2B07A"; g.beginPath(); g.arc(66 + i * 17, py, 2.4, 0, 7); g.fill(); }
+  g.fillStyle = "#BDBDBD"; g.fillRect(34, 366, 34, 42); g.strokeRect(34, 366, 34, 42);
+  for (const [name, py] of [["PRG", 338], ["RST", 436]]) { g.fillStyle = "#D5D5D5"; g.fillRect(52, py - 9, 18, 18); g.fillStyle = "#4A4A4A"; g.beginPath(); g.arc(61, py, 5, 0, 7); g.fill(); text(name, 61, py + 16, GREY, 9, "center"); }
+  text("Heltec board", 12, 262, BLUE, "bold 14px "); text("It does not move", 12, 280, GREY, 12);
+
+  // The antenna sends one message at a time
+  g.strokeStyle = "#3A3A3A"; g.lineWidth = 5; g.beginPath(); g.moveTo(404, 384); g.lineTo(404, 300); g.stroke();
+  g.lineWidth = 2; g.beginPath(); g.moveTo(390, 384); g.lineTo(404, 384); g.stroke();
+  const age = (performance.now() - pulse) / 800;
+  for (let i = 0; i < 3; i++) {
+    g.globalAlpha = age > i * .2 && age < 1 + i * .1 ? 1 : .15; g.strokeStyle = blocked ? RED : BLUE; g.lineWidth = 2.4;
+    g.beginPath(); g.arc(406, 306, 13 + i * 11, -.75, .75); g.stroke();
+  }
+  g.globalAlpha = 1;
+  text(blocked ? "Blocked" : "LoRa", 431, 350, blocked ? RED : BLUE, 12, "center");
+  drawOled(g, k, x, y, total, over);
+}
+
+function drawOled(g, k, x, y, total, over) {
+  g.save();
+  g.fillStyle = "#1B1B1B"; g.fillRect(88, 319, 284, 136);
+  g.setTransform(2 * k, 0, 0, 2 * k, 102 * k, 323 * k);  // the screen has 128 x 64 points
+  g.beginPath(); g.rect(0, 0, 128, 64); g.clip();
+  g.fillStyle = "#050B12"; g.fillRect(0, 0, 128, 64);
+  g.strokeStyle = g.fillStyle = GLOW; g.lineWidth = 1; g.textAlign = "left";
+  if (unknown) { g.textBaseline = "top"; g.font = "16px Arial"; g.fillText(unknown, 6, 22); g.restore(); return; }
+  for (const r of [28, 14]) { g.beginPath(); g.arc(32, 32, r, 0, 7); g.stroke(); }
+  g.beginPath(); g.moveTo(29, 32); g.lineTo(35, 32); g.moveTo(32, 29); g.lineTo(32, 35); g.stroke();
+  const scale = 14 / limit, far = Math.min(1, 24 / Math.max(.01, total * scale)), one = v => (Math.round(v * 10) / 10 + 0).toFixed(1);
+  g.beginPath(); g.arc(32 + x * scale * far, 32 - y * scale * far, 4, 0, 7); g.fill();
+  g.textBaseline = "top"; g.font = "10px Arial";
+  g.fillText("x " + one(x), 68, 1); g.fillText("y " + one(y), 68, 12);
+  g.font = "16px Arial"; g.fillText(total.toFixed(1) + "°", 68, 24);
+  g.font = "10px Arial"; g.fillText("Limit " + limit, 68, 42);
+  if (over && performance.now() % 1000 < 500) { g.fillRect(66, 52, 60, 12); g.fillStyle = "#050B12"; g.fillText("ALERT", 68, 53); }
+  else if (!over) g.fillText("OK", 68, 53);
+  g.restore();
+}
+
+function drawChart() {
+  const c = $("chart"), w = c.clientWidth, h = c.clientHeight, k = devicePixelRatio || 1;
+  if (!w) return;
+  if (c.width !== Math.round(w * k) || c.height !== Math.round(h * k)) { c.width = Math.round(w * k); c.height = Math.round(h * k); }
+  const g = c.getContext("2d"), left = 38, right = 66, bottom = h - 26, W = w - left - right;
+  g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, w, h);
+  const top = Math.max(limit * 1.6, ...slots.map(s => (s.change || 0) * 1.12));
+  const X = i => left + (i + SHOWN - slots.length) / (SHOWN - 1) * W, Y = v => bottom - v / top * (bottom - 12);
+  g.font = "12px " + FONT; g.textBaseline = "middle";
+  g.fillStyle = "#FAEEEB"; g.fillRect(left, 0, W, Y(limit));
+  const step = [.5, 1, 2, 5, 10, 20].find(s => top / s <= 6) || 30;
+  g.fillStyle = GREY; g.textAlign = "right";
+  for (let v = 0; v <= top; v += step) g.fillText(v + "°", left - 8, Y(v));
+  g.strokeStyle = PALE; g.beginPath(); g.moveTo(left, bottom); g.lineTo(left + W, bottom); g.stroke();
+  g.textAlign = "left"; g.fillText(w > 460 ? `Last ${SHOWN} messages. An empty space has no valid reading` : "An empty space has no valid reading", left, h - 8);
+  g.strokeStyle = RED; g.lineWidth = 1.5; g.beginPath(); g.moveTo(left, Y(limit)); g.lineTo(left + W, Y(limit)); g.stroke();
+  g.fillStyle = RED; g.fillText("Limit", left + W + 8, Y(limit));
+  g.strokeStyle = BLUE; g.lineWidth = 2.2; g.lineJoin = "round"; g.beginPath();
+  slots.forEach((s, i) => s.change == null ? 0 : slots[i - 1]?.change == null ? g.moveTo(X(i), Y(s.change)) : g.lineTo(X(i), Y(s.change)));
+  g.stroke();
+  slots.forEach((s, i) => {
+    if (s.change != null) { g.fillStyle = s.change > limit ? RED : BLUE; g.beginPath(); g.arc(X(i), Y(s.change), 2.8, 0, 7); g.fill(); }
+    if (s.attack) { g.strokeStyle = RED; g.lineWidth = 2; const x = X(i), y = bottom - 10; g.beginPath(); g.moveTo(x - 5, y - 5); g.lineTo(x + 5, y + 5); g.moveTo(x + 5, y - 5); g.lineTo(x - 5, y + 5); g.stroke(); }
+  });
+  const now = slots[slots.length - 1];
+  if (now?.change != null && Math.abs(Y(now.change) - Y(limit)) > 16) {
+    g.font = "bold 17px " + FONT; g.fillStyle = now.change > limit ? RED : BLUE; g.fillText(degrees(now.change), left + W + 8, Y(now.change));
+  }
+}
+
+// ---- Ways to tilt the sensor
+let from = null;
+const scene = $("scene");
+const used = () => { touched = true; };
+scene.onpointerdown = e => { used(); from = { px: e.clientX, py: e.clientY, x: tilt.x, y: tilt.y }; scene.setPointerCapture(e.pointerId); scene.className = "held"; };
+scene.onpointermove = e => { if (from) { tilt.x = clamp(from.x + (e.clientX - from.px) / 9, -30, 30); tilt.y = clamp(from.y - (e.clientY - from.py) / 9, -30, 30); } };
+scene.onpointerup = scene.onpointercancel = () => { from = null; scene.className = ""; };
+scene.onkeydown = e => {
+  const move = { ArrowLeft: [-.5, 0], ArrowRight: [.5, 0], ArrowUp: [0, .5], ArrowDown: [0, -.5] }[e.key];
+  if (move && !real) { used(); e.preventDefault(); tilt.x = clamp(tilt.x + move[0], -30, 30); tilt.y = clamp(tilt.y + move[1], -30, 30); }
+};
+$("flat").onclick = () => { used(); tilt.x = zero.x; tilt.y = zero.y; };
+$("zero").onclick = () => {
+  used();
+  const r = real ? measured : tilt;
+  if (!r) return;
+  zero.x = r.x; zero.y = r.y; clear();
+};
+$("limit").oninput = e => { limit = +e.target.value; earlier = { alert: false, high: 0, low: 0 }; $("value").textContent = limit + "°"; judge(); drawChart(); };
+$("change").onclick = () => {
+  if (!last) return;
+  const m = encode(measure(), key), i = 5 + Math.floor(Math.random() * 7);
+  counter--;  // the altered copy is not a new measurement
+  m[i] ^= 1 + Math.floor(Math.random() * 255);
+  attack(m, i);
+};
+$("repeat").onclick = () => { if (old) attack(old); };
+$("block").onclick = () => { blocked = !blocked; $("block").setAttribute("aria-pressed", blocked); $("block").textContent = blocked ? "Free the radio" : "Block the radio"; quietUntil = 0; };
+
+if (!real && "DeviceOrientationEvent" in window && matchMedia("(pointer: coarse)").matches) $("phone").hidden = false;
+$("phone").onclick = async () => {
+  try { if (DeviceOrientationEvent.requestPermission && await DeviceOrientationEvent.requestPermission() !== "granted") throw 0; } catch { $("hold").textContent = "The phone did not give permission"; return; }
+  let ready = false;
+  addEventListener("deviceorientation", e => {
+    if (e.beta == null) return;
+    if (!ready) { ready = true; zero.x = clamp(-e.gamma, -60, 60); zero.y = clamp(e.beta, -60, 60); clear(); $("hold").textContent = "Tilt your phone"; }
+    used(); tilt.x = clamp(-e.gamma, -60, 60); tilt.y = clamp(e.beta, -60, 60);
+  });
+  setTimeout(() => { if (!ready) $("hold").textContent = "This phone does not share its sensor. Drag the drawing"; }, 1500);
+};
+
+// ---- The real boards. The station verifies, and this page only shows the result
+let seen = -1;
+async function follow() {
+  try {
+    const answer = await (await fetch("/live?after=" + seen)).json();
+    for (const r of answer.readings) {
+      if (last) for (let n = last.counter + 1; n < r.counter && n < last.counter + 1 + SHOWN && !r.restarted; n++) add({ change: null });
+      if (!measured && r.good) { zero.x = r.x; zero.y = r.y; }
+      if (last || r === answer.readings[answer.readings.length - 1]) pulse = performance.now();
+      last = r; seen = r.counter;
+      if (!r.failed) { tilt.x = r.x; tilt.y = r.y; }
+      if (r.good) measured = r;
+      $("measured").textContent = r.failed ? "Nothing: the sensor does not answer" : `x ${r.x.toFixed(2)}°, y ${r.y.toFixed(2)}°, ${power(r.battery)}${r.good ? "" : ", in movement"}`;
+      showMessage(r.packet.match(/../g).map(v => parseInt(v, 16)));
+      add({ change: r.good ? changeOf(r) : null });
+    }
+    const old = answer.age > 3 * answer.every;
+    decide(answer.reason ? "Last rejected message: " + answer.reason : !last ? "Waiting for the first message" : old ? `No messages for ${Math.round(answer.age)} seconds` : `Accepted. Message ${last.counter}, signal ${last.rssi} dBm${last.failed ? ". It reports a sensor failure" : ""}`, !!answer.reason || old || !!last?.failed);
+    trust(last && old ? "No data" : last?.failed ? "Sensor failure" : "", old ? "The station does not know the tilt now. The figure shows the last messages received." : "The board answers, but its sensor does not. Check the cables.");
+    $("counts").textContent = `Accepted: ${answer.accepted}. Rejected: ${answer.rejected}. Lost: ${answer.lost}.`;
+  } catch {
+    decide("The station does not answer", true);
+    trust("No connection", "This page does not receive data from the computer. The figure shows the last messages received.");
+  }
+}
+
+function trust(problem, why) {
+  unknown = problem;
+  judge();
+  if (problem) { $("state").className = "alert"; $("state").textContent = problem; $("why").textContent = why; }
+}
+
+if (real) {
+  $("about").textContent = "Live data of the board. The computer verified each message before showing it here.";
+  $("hold").textContent = "The sensor now";
+  $("hint").textContent = "The last message received by the base.";
+  $("attacks").hidden = $("flat").hidden = true;
+  scene.style.pointerEvents = "none";
+  follow(); setInterval(follow, 1000);
+} else {
+  for (let n = 0; n < 40; n++) { const r = measure(); last = r; count.accepted++; slots.push({ change: changeOf(r) }); }
+  send(); setInterval(send, every);
+}
+const begin = performance.now();
+(function frame() {
+  if (!touched && !real) {  // until somebody touches it, the sensor moves alone to show what happens
+    const t = (performance.now() - begin) / 1000, wave = t < 3 ? 0 : (1 - Math.cos((t - 3) / 3)) / 2;
+    tilt.x = 7 * wave; tilt.y = 2.5 * wave;
+  }
+  drawScheme();
+  requestAnimationFrame(frame);
+})();
+addEventListener("resize", drawChart);
+judge(); drawChart();
+</script>
+</body>
+</html>

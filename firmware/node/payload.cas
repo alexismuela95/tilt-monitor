@@ -1,0 +1,26 @@
+// The 7 bytes of a measurement. Cascabel proves that every value fits and that none is lost.
+board heltec_wifi_lora_32_V3;
+
+struct Payload {
+    data: [u8; 7],
+}
+
+// Angles in hundredths of a degree. The offset of 9000 avoids negative numbers inside the message.
+fn pack(tilt_x: i32(-9000..=9000), tilt_y: i32(-9000..=9000), battery_mv: i32(0..=5000), flags: u8) -> Payload
+    ensures { (result.data[0] as i32) * 256 + (result.data[1] as i32) == tilt_x + 9000 }
+    ensures { (result.data[2] as i32) * 256 + (result.data[3] as i32) == tilt_y + 9000 }
+    ensures { (result.data[4] as i32) * 256 + (result.data[5] as i32) == battery_mv }
+    ensures { result.data[6] == flags }
+{
+    let x: i32(0..=18000) = tilt_x + 9000;
+    let y: i32(0..=18000) = tilt_y + 9000;
+    let mut bytes: [u8; 7] = [0; 7];
+    bytes[0] = (x / 256) as u8;
+    bytes[1] = (x % 256) as u8;
+    bytes[2] = (y / 256) as u8;
+    bytes[3] = (y % 256) as u8;
+    bytes[4] = (battery_mv / 256) as u8;
+    bytes[5] = (battery_mv % 256) as u8;
+    bytes[6] = flags;
+    return Payload { data: bytes };
+}

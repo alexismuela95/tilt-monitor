@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.tmp/
+.env
+ESTADO.md
+# Keys and real measurements stay on the computer
+firmware/node/key.h
+station.key
+*.db
+report/
